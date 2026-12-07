@@ -1,0 +1,220 @@
+package productwrite
+
+import (
+	"github.com/dujiao-next/internal/constants"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
+
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+
+	"github.com/dujiao-next/internal/shared/money"
+
+	"github.com/shopspring/decimal"
+)
+
+// ProductRepository 是商品创建和更新所需的最小持久化端口。
+type ProductRepository interface {
+	GetByID(id string) (*productdomain.Product, error)
+	Create(item *productdomain.Product) error
+	Update(item *productdomain.Product) error
+	CountBySlug(slug string, excludeID *string) (int64, error)
+	QuickUpdate(id string, fields map[string]interface{}) error
+}
+
+// SKURepository 是商品写入用例所需的 SKU 持久化端口。
+type SKURepository interface {
+	ListByProduct(productID uint, onlyActive bool) ([]productdomain.ProductSKU, error)
+	Create(item *productdomain.ProductSKU) error
+	Update(item *productdomain.ProductSKU) error
+	Delete(id uint) error
+	PurgeSoftDeletedByProductAndCode(productID uint, skuCode string) error
+}
+
+// CategoryRepository 是商品分类归属校验所需的最小端口。
+type CategoryRepository interface {
+	productdomain.CategoryAssignmentRepository
+}
+
+// PaymentChannelStoresitory 是商品允许支付渠道过滤所需的最小端口。
+type PaymentChannelStoresitory interface {
+	ListByIDs(ids []uint) ([]paymentdomain.PaymentChannel, error)
+}
+
+// CardSecretStockRepository 是修改自动发货 SKU 前所需的库存保护端口。
+type CardSecretStockRepository interface {
+	CountByProduct(productID, skuID uint) (int64, int64, int64, error)
+}
+
+// TransactionRepositories 是一次商品写事务内绑定的仓储集合。
+type TransactionRepositories struct {
+	Products    ProductRepository
+	SKUs        SKURepository
+	CardSecrets CardSecretStockRepository
+}
+
+// UnitOfWork 隐藏具体数据库和事务对象，不向 Application 暴露 GORM。
+type UnitOfWork interface {
+	WithinTransaction(fn func(repositories TransactionRepositories) error) error
+}
+
+// Options 描述商品写入应用服务依赖。
+type Options struct {
+	Products        ProductRepository
+	SKUs            SKURepository
+	Categories      CategoryRepository
+	PaymentChannels PaymentChannelStoresitory
+	Transactions    UnitOfWork
+}
+
+// WriteService 编排商品创建、更新和 SKU 同步。
+type WriteService struct {
+	products        ProductRepository
+	skus            SKURepository
+	categories      CategoryRepository
+	paymentChannels PaymentChannelStoresitory
+	transactions    UnitOfWork
+}
+
+// NewWriteService 创建商品写入应用服务。
+func NewWriteService(options Options) *WriteService {
+	return &WriteService{
+		products:        options.Products,
+		skus:            options.SKUs,
+		categories:      options.Categories,
+		paymentChannels: options.PaymentChannels,
+		transactions:    options.Transactions,
+	}
+}
+
+// CreateProductInput 创建或完整更新商品的输入。
+type CreateProductInput struct {
+	// ChannelPrices configures the hidden DEFAULT SKU for single-spec products.
+	ChannelPrices map[string]string
+	CostCurrency  *string
+
+	CategoryID           uint
+	Slug                 string
+	MembershipPlan       *string
+	SeoMetaJSON          map[string]interface{}
+	TitleJSON            map[string]interface{}
+	DescriptionJSON      map[string]interface{}
+	ContentJSON          map[string]interface{}
+	InstructionsJSON     map[string]interface{}
+	ManualFormSchemaJSON map[string]interface{}
+	PriceAmount          decimal.Decimal
+	CostPriceAmount      decimal.Decimal
+	// WholesalePrices 为可选字段：nil 表示更新时保留，非 nil 表示整体覆盖。
+	WholesalePrices     *[]productdomain.WholesalePriceInput
+	Images              []string
+	Tags                []string
+	PurchaseType        string
+	MinPurchaseQuantity *int
+	MaxPurchaseQuantity *int
+	StockDisplayMode    string
+	FulfillmentType     string
+	ManualStockTotal    *int
+	SKUs                []ProductSKUInput
+	PaymentChannelIDs   []uint
+	// AffiliateRatePercent 是商品级返利比例：nil 表示继承全站比例，0 表示不参与返利。
+	// 需配合 AffiliateRatePercentSet 使用：未携带字段时保留原值，显式 null 才清除为继承。
+	AffiliateRatePercent *money.Amount
+	// AffiliateRatePercentSet 表示请求是否携带了 AffiliateRatePercent 字段（含显式 null）。
+	AffiliateRatePercentSet bool
+	IsActive                *bool
+	SortOrder               int
+}
+
+// ProductSKUInput 描述商品 SKU 的完整写入值。
+type ProductSKUInput struct {
+	// Nil preserves existing prices; an empty map explicitly clears them.
+	ChannelPrices map[string]string
+	CostCurrency  *string
+
+	ID              uint
+	SKUCode         string
+	SpecValuesJSON  map[string]interface{}
+	PriceAmount     decimal.Decimal
+	CostPriceAmount decimal.Decimal
+	// ManualStockTotal 为 nil 表示保持该 SKU 现有的实时库存（新建 SKU 视为 0），
+	// 避免后台用打开表单时的旧值覆盖期间被下单预占后的库存。
+	ManualStockTotal *int
+	// AffiliateRatePercent 为 SKU 级返利比例：nil 表示继承商品/全站比例。
+	// 需配合 AffiliateRatePercentSet 使用：未携带字段时保留原值，显式 null 才清除为继承。
+	AffiliateRatePercent *money.Amount
+	// AffiliateRatePercentSet 表示请求是否携带了 AffiliateRatePercent 字段（含显式 null）。
+	AffiliateRatePercentSet bool
+	IsActive                *bool
+	SortOrder               int
+}
+
+func (s *WriteService) filterAvailablePaymentChannelIDs(ids []uint) ([]uint, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	uniqueIDs := make([]uint, 0, len(ids))
+	seen := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return nil, nil
+	}
+	if s.paymentChannels == nil {
+		return uniqueIDs, nil
+	}
+
+	channels, err := s.paymentChannels.ListByIDs(uniqueIDs)
+	if err != nil {
+		return nil, err
+	}
+	activeIDs := make(map[uint]struct{}, len(channels))
+	for _, channel := range channels {
+		if channel.IsActive {
+			activeIDs[channel.ID] = struct{}{}
+		}
+	}
+
+	filtered := make([]uint, 0, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		if _, ok := activeIDs[id]; ok {
+			filtered = append(filtered, id)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+	return filtered, nil
+}
+
+// validateLifetimeMembershipDraft enforces the only paid membership plan
+// without making it sellable before the durable entitlement flow exists.
+// Existing ordinary goods and member-level discounts remain independent.
+func validateLifetimeMembershipDraft(input CreateProductInput, purchaseType string, isActive bool) error {
+	if input.MembershipPlan == nil {
+		return nil
+	}
+	if *input.MembershipPlan != productdomain.LifetimeMembershipPlan ||
+		purchaseType != constants.ProductPurchaseMember || isActive ||
+		(input.MinPurchaseQuantity != nil && *input.MinPurchaseQuantity != 1) ||
+		(input.MaxPurchaseQuantity != nil && *input.MaxPurchaseQuantity != 1) ||
+		(input.WholesalePrices != nil && len(*input.WholesalePrices) != 0) ||
+		len(input.SKUs) > 1 {
+		return productcontract.ErrProductPurchaseInvalid
+	}
+	if len(input.SKUs) == 1 {
+		sku := input.SKUs[0]
+		if sku.SKUCode != productdomain.DefaultSKUCode || len(sku.SpecValuesJSON) != 0 ||
+			(sku.IsActive != nil && !*sku.IsActive) {
+			return productcontract.ErrProductSKUInvalid
+		}
+	}
+	return nil
+}

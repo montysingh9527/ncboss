@@ -1,0 +1,7 @@
+# Telegram encrypted invite persistence — batch 53
+
+Stacked on batch 52 with the CI-reported gofmt correction. Batches 50 and 51 passed all four CI jobs. Batch 52 original CI failed formatting; the corrected candidate still needs CI.
+
+AES-256-GCM with random nonce and associated data binding the exact task, attempt, recipient, expiry and key ID. Keys must be supplied by a trusted secret manager, never persisted with ciphertext. Atomic encrypted invite insertion and transition from dispatching to invite_ready. This means a link is persisted, not that admission or fulfillment has occurred. No plaintext API route is added. Tests cover wrong key length, expired link, duplicate completion, tamper detection, recipient mismatch and rollback on storage failure. No live request is made and tests still await candidate CI.
+
+The previously reviewed Bot API transport can create a 24-hour join-request link; the actual worker must connect it to trusted payment, current identity and channel permission checks, serialize with refund/revocation and call CompleteInvite only for the verified result. Missing/uncertain results must not trigger duplicate remote creation. Secure key provisioning, rotation, authenticated retrieval, admission, actual expiry/reissue and revocation reconciliation remain required. Do not release an expired or pending link through public endpoints. Preserve historical audit and use versioned attempts before reissue. No production migrations, payment or Bot execution enabled.
